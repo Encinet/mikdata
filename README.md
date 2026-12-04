@@ -26,6 +26,14 @@ Run `bun run check` for tests, type checking and a deployment dry run.
 3. Point the `DB` binding at the existing D1 database for the environment.
 4. Run `bun run check`, then `bun run deploy`.
 
+| Worker secret | Where to set the same value | Purpose |
+| --- | --- | --- |
+| `MIKWEB_TO_MIKDATA_TOKEN` | MikWeb server environment | Authenticate MikWeb requests for sign-in, accounts, and submissions. |
+| `MIKDATA_TO_MIKD_CHAT_TOKEN` | mikd's `/etc/mikd/secrets.env` | Authenticate MikData requests to the private chat API for admission, authorization, and revocation. |
+| `MIKDATA_CHAT_LEASE_MASTER_KEY` | MikData only | Derive the per-session keys used to authenticate chat lease checks and their results. |
+
+Generate the two chat values independently from 32 random bytes each and encode them as unpadded Base64url. A control token rotation affects private API calls. A lease master key rotation requires browsers to obtain new chat authorization.
+
 ## Buildings
 
 The S3 credentials need read, write and delete access under `buildings/`. The public image base URL defaults to the bucket URL.

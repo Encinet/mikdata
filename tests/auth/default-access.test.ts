@@ -1,3 +1,4 @@
+import { chatSessionScope } from '../../src/auth/tokens';
 import { expect, test } from 'bun:test';
 import { authCall, passkeyFixture, PLAYER_UUID, seedSession, authFixture } from '../helpers/auth';
 
@@ -10,6 +11,7 @@ function newcomerStore() {
         uuid: PLAYER_UUID, role: 'default', credentialsChangedAt: 0, banned: false,
       } });
       controls.push(url.pathname);
+      if (url.pathname === '/api/chat/binding') return new Response(null, { status: 204 });
       return Response.json({ ok: true, lastActivityAt: 0 });
     },
   } as Fetcher });
@@ -43,13 +45,12 @@ test('default accounts can sign in with an existing Passkey', async () => {
 test('default accounts can authorize encrypted web chat after a membership downgrade', async () => {
   const { store, values, controls } = newcomerStore();
   const { token, record } = await seedSession(values);
-  const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-  const clientPublicKey = Buffer.from(await crypto.subtle.exportKey('raw', pair.publicKey)).toString('base64url');
   const result = await authCall(store, {
-    action: 'authorizeWebChat', sessionId: token, connectionId: 'A'.repeat(32), clientPublicKey,
+    action: 'authorizeWebChat', sessionId: token, connectionId: 'A'.repeat(43),
+    channelBinding: 'B'.repeat(64), chatScope: await chatSessionScope(token),
   });
   expect(result).toEqual({ status: 200, body: { ok: true } });
-  expect(controls).toEqual(['/api/chat/authorize']);
+  expect(controls).toEqual(['/api/chat/binding', '/api/chat/authorize']);
   expect(values.has(`session:${record.sidHash}`)).toBe(true);
   expect(values.get(`account:${PLAYER_UUID}`)).toMatchObject({ role: 'default' });
 });

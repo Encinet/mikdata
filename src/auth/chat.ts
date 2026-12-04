@@ -1,69 +1,91 @@
-import type { SessionService } from './sessions';
+import { policyIsFresh, type SessionService } from './sessions';
 import { activeSession } from './model';
 import { eligibleAccount, type AccountRecord } from '../players/accounts';
 import { consumeRateLimit, rateLimitKey } from './rate-limit';
-import { bufferToBase64url, base64urlToBuffer, chatSessionScope } from './tokens';
+import { bufferToBase64url, base64urlToBuffer, chatSessionScope, sha256 } from './tokens';
 import type { AuthResult, SessionRecord } from './model';
 import type { Env } from '../env';
 
-export async function authorizeWebChat(
+export const TOKEN32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+const TOKEN48 = /^[A-Za-z0-9_-]{64}$/;
+
+type ChatLogin = { session: SessionRecord; account: AccountRecord };
+
+function activeChatLogin(row: ChatLogin | undefined): row is ChatLogin {
+  return !!row && activeSession(row.session) && eligibleAccount(row.account) &&
+    Date.parse(row.session.authenticatedAt) > (row.account.credentialsChangedAt ?? 0);
+}
+
+function controlToken(env: Env) {
+  const token = env.MIKDATA_TO_MIKD_CHAT_TOKEN;
+  return token && TOKEN32.test(token) && token !== env.MIKDATA_CHAT_LEASE_MASTER_KEY ? token : null;
+}
+
+function postChatControl(env: Env, token: string, path: string, body: object, timeout = 5000) {
+  return env.VPC_SERVICE.fetch(new URL('/api/chat/' + path, env.MINECRAFT_SERVER_URL), {
+    method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(timeout),
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function connectWebChat(
   sessions: SessionService,
   sessionId: string,
-  connectionId: string,
-  clientPublicKey: string,
-  expectedScope?: unknown,
+  request: Record<string, unknown>,
 ): Promise<AuthResult> {
-  if (!/^[A-Za-z0-9_-]{32}$/.test(connectionId) || !/^[A-Za-z0-9_-]{87}$/.test(clientPublicKey))
+  const { type, connectionId, channelBinding, chatScope } = request;
+  const fields = Object.keys(request).length;
+  if (!(type === 'admit' && fields === 2 || type === 'authorize' && fields === 4 && typeof connectionId === 'string' && TOKEN32.test(connectionId) &&
+      typeof channelBinding === 'string' && TOKEN48.test(channelBinding)))
     return { status: 422, body: { error: 'invalid_connection' } };
-  const keyBytes = base64urlToBuffer(clientPublicKey);
-  if (keyBytes[0] !== 4 || bufferToBase64url(keyBytes) !== clientPublicKey)
+  if (!sessionId) return { status: 401, body: { error: 'unauthenticated' } };
+  if (typeof chatScope !== 'string' || !TOKEN48.test(chatScope))
     return { status: 422, body: { error: 'invalid_connection' } };
-  // A timer confirms authority without keeping an idle login alive or writing every renewal.
-  const session = await sessions.readValidSession(sessionId, false);
-  if (!session) return { status: 401, body: { error: 'unauthenticated', clearSession: true } };
-  if (expectedScope !== undefined && expectedScope !== await chatSessionScope(sessionId))
+  if (chatScope !== await chatSessionScope(sessionId))
     return { status: 403, body: { error: 'session_changed' } };
-  const rateLimited = await consumeRateLimit(sessions.env.DB,
-    rateLimitKey('web-chat:authorize', session.playerUuid),
-    20,
-    60,
-  );
-  if (rateLimited) return rateLimited;
-  const account = await sessions.readAccount(session.playerUuid);
-  if (!eligibleAccount(account)) return { status: 403, body: { error: 'chat_forbidden' } };
-  const valid = await sessions.storage.transaction((txn) => sessions.sessionStillActive(txn, session));
-  if (!valid) return { status: 401, body: { error: 'unauthenticated', clearSession: true } };
-  const checkedAt = Date.now();
-  const expiresAt = Math.min(
-    checkedAt + 60_000,
-    Date.parse(session.idleExpiresAt),
-    Date.parse(session.absoluteExpiresAt),
-  );
-  const key = await renewalKey(sessions.env);
-  if (!key) return { status: 503, body: { error: 'chat_unavailable' } };
-  const renewalToken = bufferToBase64url(await crypto.subtle.sign('HMAC', key, renewalInput(session.sidHash)));
+  const token = controlToken(sessions.env);
+  const master = sessions.env.MIKDATA_CHAT_LEASE_MASTER_KEY;
+  if (!token || !master || !TOKEN32.test(master))
+    return { status: 503, body: { error: 'chat_unavailable' } };
+  const sidHash = await sha256(sessionId);
+  const row = (await sessions.storage.chatSessions([sidHash])).get(sidHash);
+  if (!activeChatLogin(row))
+    return { status: 401, body: { error: 'unauthenticated', clearSession: true } };
+  const { session } = row;
+  let { account } = row;
+  const limited = await consumeRateLimit(sessions.env.DB, rateLimitKey('web-chat:' + type, session.playerUuid), 20, 60);
+  if (limited) return limited;
+
   try {
-    const response = await sessions.env.VPC_SERVICE.fetch(
-      new URL('/api/chat/authorize', sessions.env.MINECRAFT_SERVER_URL),
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        // Workers supports follow/manual only; non-2xx responses are rejected below.
-        redirect: 'manual',
-        body: JSON.stringify({
-          connectionId,
-          clientPublicKey,
-          playerUuid: session.playerUuid,
-          playerName: account.currentName,
-          sessionRef: session.sidHash,
-          renewalToken,
-          authenticatedAt: Date.parse(session.authenticatedAt),
-          checkedAt,
-          expiresAt,
-        }),
-        signal: AbortSignal.timeout(5000),
-      },
-    );
+    if (type === 'admit') {
+      const response = await postChatControl(sessions.env, token, 'admit', { sessionRef: sidHash });
+      if (response.status === 429) return { status: 429, body: { error: 'chat_capacity' } };
+      if (response.ok) {
+        const { ticket } = await response.json() as { ticket?: unknown };
+        if (typeof ticket === 'string' && TOKEN32.test(ticket))
+          return { status: 200, body: { ticket } };
+      }
+      return { status: 503, body: { error: 'chat_unavailable' } };
+    }
+    if (!policyIsFresh(account)) {
+      const bound = await postChatControl(sessions.env, token, 'binding', { connectionId, channelBinding, sessionRef: sidHash });
+      if (bound.status === 409) return { status: 409, body: { error: 'connection_unavailable' } };
+      if (bound.status !== 204) return { status: 503, body: { error: 'chat_unavailable' } };
+      const refreshed = await sessions.readAccount(session.playerUuid);
+      if (!eligibleAccount(refreshed)) return { status: 403, body: { error: 'chat_forbidden' } };
+      account = refreshed;
+    }
+    const valid = await sessions.storage.transaction((txn) => sessions.sessionStillActive(txn, session));
+    if (!valid) return { status: 401, body: { error: 'unauthenticated', clearSession: true } };
+    const checkedAt = Date.now();
+    const masterKey = await importHmac(base64urlToBuffer(master), ['sign']);
+    const renewalKey = bufferToBase64url(await deriveRenewalKey(masterKey, sidHash));
+    const response = await postChatControl(sessions.env, token, 'authorize', {
+      connectionId, channelBinding, playerUuid: session.playerUuid, playerName: account.currentName,
+      sessionRef: sidHash, renewalKey, authenticatedAt: Date.parse(session.authenticatedAt), checkedAt,
+      expiresAt: Math.min(checkedAt + 60_000, Date.parse(session.idleExpiresAt), Date.parse(session.absoluteExpiresAt)),
+    });
     if (!response.ok) {
       const status = [403, 409, 429].includes(response.status) ? response.status : 503;
       const failure = (await response.json().catch(() => null)) as { error?: unknown } | null;
@@ -92,98 +114,102 @@ export async function authorizeWebChat(
   }
 }
 
-// This proof authorizes only a server-to-server check of one website session.
-function renewalInput(ref: string) {
-  return new TextEncoder().encode('mikd/chat/session-check/v1\0' + ref);
+const encoder = new TextEncoder();
+
+async function importHmac(bytes: Uint8Array<ArrayBuffer>, usages: ('sign' | 'verify')[]) {
+  try {
+    return await crypto.subtle.importKey('raw', bytes, { name: 'HMAC', hash: 'SHA-384' }, false, usages);
+  } finally {
+    bytes.fill(0);
+  }
 }
 
-async function renewalKey(env: Env) {
-  const secret = env.MIKWEB_AUTH_CLIENT_SECRET?.trim();
-  if (!secret) return null;
-  return crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+function deriveRenewalKey(master: CryptoKey, sessionRef: string) {
+  return crypto.subtle.sign('HMAC', master, encoder.encode('mikd/chat/lease-key/v3\0' + sessionRef));
 }
 
 interface LeaseCheck {
   sessionRef: string;
-  renewalToken: string;
-  lastActivityAt?: number;
+  requestedAt: number;
+  lastActivityAt: number;
+  proof: string;
 }
 
 function hasSessionRef(value: unknown): value is { sessionRef: string } {
   return !!value && typeof value === 'object' && 'sessionRef' in value &&
-    typeof value.sessionRef === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value.sessionRef);
+    typeof value.sessionRef === 'string' && TOKEN32.test(value.sessionRef);
 }
 
-function validCheck(value: unknown): value is LeaseCheck {
-  if (!hasSessionRef(value)) return false;
-  const check = value as Partial<LeaseCheck>;
-  return typeof check.renewalToken === 'string' && /^[A-Za-z0-9_-]{43}$/.test(check.renewalToken)
-    && (check.lastActivityAt === undefined || (Number.isSafeInteger(check.lastActivityAt) && check.lastActivityAt >= 0));
+function freshCheck(item: { sessionRef: string }, now: number): item is LeaseCheck {
+  const check = item as Partial<LeaseCheck>;
+  return Object.keys(check).length === 4 &&
+    typeof check.proof === 'string' && TOKEN48.test(check.proof) &&
+    typeof check.requestedAt === 'number' && Number.isSafeInteger(check.requestedAt) &&
+    check.requestedAt >= now - 15_000 && check.requestedAt <= now + 5000 &&
+    typeof check.lastActivityAt === 'number' && Number.isSafeInteger(check.lastActivityAt) &&
+    check.lastActivityAt >= 0 && check.lastActivityAt <= check.requestedAt;
+}
+
+async function verifiedCheck(master: CryptoKey, item: { sessionRef: string }, now: number) {
+  if (!freshCheck(item, now)) return null;
+  const key = await importHmac(new Uint8Array(await deriveRenewalKey(master, item.sessionRef)), ['sign', 'verify']);
+  const message = ['mikd/chat/lease-request/v3', item.sessionRef, item.requestedAt, item.lastActivityAt].join('\0');
+  const valid = await crypto.subtle.verify('HMAC', key, base64urlToBuffer(item.proof), encoder.encode(message));
+  return valid ? { item, key } : null;
 }
 
 export async function checkChatLeases(sessions: SessionService, input: Record<string, unknown>): Promise<AuthResult> {
-  const batch = 'checks' in input;
-  const items = batch ? input.checks : [input];
-  if (!Array.isArray(items) || items.length === 0 || items.length > 16 ||
+  const items = input.checks;
+  if (Object.keys(input).length !== 1 || !Array.isArray(items) || items.length === 0 || items.length > 16 ||
       !items.every(hasSessionRef) || new Set(items.map(item => item.sessionRef)).size !== items.length)
-    return { status: batch ? 422 : 403, body: { error: 'invalid_check' } };
-  const key = await renewalKey(sessions.env);
-  if (!key) return { status: 503, body: { error: 'chat_unavailable' } };
-  const verified = await Promise.all(items.map(item => validCheck(item) && crypto.subtle.verify('HMAC', key,
-    base64urlToBuffer(item.renewalToken), renewalInput(item.sessionRef))));
-  const checkedAt = Date.now();
-  const rows = await sessions.storage.chatSessions(items.filter((_, i) => verified[i]).map(item => item.sessionRef));
-  const results = await Promise.all(items.map(async (item, i): Promise<AuthResult> => {
-    if (!verified[i] || !validCheck(item)) return { status: 403, body: { error: 'forbidden' } };
+    return { status: 422, body: { error: 'invalid_check' } };
+  const encoded = sessions.env.MIKDATA_CHAT_LEASE_MASTER_KEY;
+  if (!encoded || !TOKEN32.test(encoded)) return { status: 503, body: { error: 'chat_unavailable' } };
+  const now = Date.now();
+  const master = await importHmac(base64urlToBuffer(encoded), ['sign']);
+  const verified = await Promise.all(items.map(item => verifiedCheck(master, item, now)));
+  const rows = await sessions.storage.chatSessions(verified.flatMap(v => v ? [v.item.sessionRef] : []));
+  const results = await Promise.all(verified.map(async (check, i) => {
+    const { sessionRef } = items[i];
+    if (!check) return { sessionRef, status: 403 };
+    const { key, item } = check;
     try {
-      return await checkedLease(sessions, rows.get(item.sessionRef), item.lastActivityAt, checkedAt);
+      const lease = await checkedLease(sessions, rows.get(sessionRef), item);
+      const status = lease ? 200 : 401;
+      const fields = ['mikd/chat/lease-result/v3', item.proof, status];
+      if (lease) fields.push(lease.playerUuid, lease.authenticatedAt, lease.checkedAt, lease.expiresAt, lease.playerName);
+      const mac = bufferToBase64url(await crypto.subtle.sign('HMAC', key, encoder.encode(fields.join('\0'))));
+      return { sessionRef, status, ...(lease && { lease }), mac };
     } catch {
-      return { status: 503, body: { error: 'chat_unavailable' } };
+      return { sessionRef, status: 503 };
     }
   }));
-  if (!batch) return results[0];
-  return { status: 200, body: { results: results.map(({status, body}, i) => ({
-    sessionRef: items[i].sessionRef, status, ...(status === 200 && { lease: body }),
-  })) } };
+  return { status: 200, body: { results } };
 }
 
-async function checkedLease(
-  sessions: SessionService,
-  current: { session: SessionRecord; account: AccountRecord } | undefined,
-  lastActivityAt: number | undefined,
-  checkedAt: number,
-): Promise<AuthResult> {
-  if (!current || !activeSession(current.session) || !eligibleAccount(current.account) ||
-      Date.parse(current.session.authenticatedAt) <= (current.account.credentialsChangedAt ?? 0))
-    return { status: 401, body: { error: 'session_revoked' } };
+async function checkedLease(sessions: SessionService, current: ChatLogin | undefined, check: LeaseCheck) {
+  if (!activeChatLogin(current)) return null;
   let session = current.session;
-  if (typeof lastActivityAt === 'number' &&
-      lastActivityAt > Date.parse(session.lastSeenAt) && lastActivityAt <= checkedAt + 5000) {
-    const touched = await sessions.touchSession(session, lastActivityAt);
-    if (!touched) return { status: 401, body: { error: 'session_revoked' } };
+  if (check.lastActivityAt > Date.parse(session.lastSeenAt)) {
+    const touched = await sessions.touchSession(session, check.lastActivityAt);
+    if (!touched) return null;
     session = touched;
   }
-  return { status: 200, body: {
+  // Replaying this request always uses its original lease horizon.
+  const checkedAt = check.requestedAt;
+  return {
     playerUuid: session.playerUuid, playerName: current.account.currentName,
     authenticatedAt: Date.parse(session.authenticatedAt), checkedAt,
-    expiresAt: Math.min(checkedAt + 60_000, Date.parse(session.idleExpiresAt), Date.parse(session.absoluteExpiresAt))
-  } };
+    expiresAt: Math.min(checkedAt + 60_000, Date.parse(session.idleExpiresAt), Date.parse(session.absoluteExpiresAt)),
+  };
 }
 
 export async function notifyChatRevocation(env: Env, sessionRefs: string[]): Promise<void> {
   if (!sessionRefs.length) return;
   try {
-    const response = await env.VPC_SERVICE.fetch(
-      new URL('/api/chat/revoke', env.MINECRAFT_SERVER_URL),
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionRefs }),
-        redirect: 'manual',
-        signal: AbortSignal.timeout(3000),
-      },
-    );
+    const token = controlToken(env);
+    if (!token) throw new Error('chat_unavailable');
+    const response = await postChatControl(env, token, 'revoke', { sessionRefs }, 3000);
     if (!response.ok) throw new Error('chat_revocation_failed');
   } catch {
     // The stored session has already been revoked. Plugin authority expires within 60 seconds.

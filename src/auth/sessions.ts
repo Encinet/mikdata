@@ -105,18 +105,17 @@ export class SessionService {
     this.ctx.waitUntil(notifyChatRevocation(this.env, [context.sessionHash]));
   }
 
-  async me(sessionId: string, clientKey: string): Promise<AuthResult> {
+  async me(sessionId: string, guestClientKey?: string): Promise<AuthResult> {
     const account = sessionId ? await this.sessionSummary(sessionId) : null;
-    const limited = await consumeRateLimit(
-      this.env.DB,
-      account ? 'me:account:' + account.playerUuid : 'me:guest:' + sanitizeRateLimitPart(clientKey),
-      account ? SESSION_CHECK_ACCOUNT_RATE_LIMIT : SESSION_CHECK_GUEST_RATE_LIMIT,
-      AUTH_RATE_LIMIT_WINDOW_SECONDS,
-    );
-    if (limited) return limited;
-    return account
-      ? { status: 200, body: { authenticated: true, account: { ...account, chatScope: await chatSessionScope(sessionId) } } }
-      : { status: 200, body: { authenticated: false, clearSession: true } };
+    if (!account) {
+      // Browser session checks have already passed the edge IP limiter.
+      const limited = guestClientKey === undefined ? null : await consumeRateLimit(this.env.DB,
+        'me:guest:' + sanitizeRateLimitPart(guestClientKey), SESSION_CHECK_GUEST_RATE_LIMIT, AUTH_RATE_LIMIT_WINDOW_SECONDS);
+      return limited ?? { status: 200, body: { authenticated: false, clearSession: true } };
+    }
+    const limited = await consumeRateLimit(this.env.DB, 'me:account:' + account.playerUuid,
+      SESSION_CHECK_ACCOUNT_RATE_LIMIT, AUTH_RATE_LIMIT_WINDOW_SECONDS);
+    return limited ?? { status: 200, body: { authenticated: true, account: { ...account, chatScope: await chatSessionScope(sessionId) } } };
   }
 
   private async sessionSummary(sessionId: string): Promise<PlayerAccountSummary | null> {
@@ -133,13 +132,15 @@ export class SessionService {
   }
 
   async logout(sessionId: string): Promise<AuthResult> {
-    const sidHash = await sha256(sessionId);
-    await this.storage.transaction(async (txn) => {
-      const session = await txn.get<SessionRecord>(sessionKey(sidHash));
-      if (session)
+    if (sessionId) {
+      const sidHash = await sha256(sessionId);
+      const removed = await this.storage.transaction(async (txn) => {
+        if (!await txn.get<SessionRecord>(sessionKey(sidHash))) return false;
         txn.delete(sessionKey(sidHash));
-    });
-    if (sessionId) this.ctx.waitUntil(notifyChatRevocation(this.env, [sidHash]));
+        return true;
+      });
+      if (removed) this.ctx.waitUntil(notifyChatRevocation(this.env, [sidHash]));
+    }
     return { status: 200, body: { ok: true, clearSession: true } };
   }
 
@@ -453,7 +454,7 @@ function publicPasskey(passkey: PasskeyRecord): Record<string, unknown> {
   };
 }
 
-function policyIsFresh(account: AccountRecord): boolean {
+export function policyIsFresh(account: AccountRecord): boolean {
   return Date.now() - (account.policyCheckedAt ?? 0) < ACCOUNT_CACHE_TTL_MS;
 }
 

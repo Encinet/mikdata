@@ -16,7 +16,9 @@ export interface Env {
   MINECRAFT_SERVER_PORT: string;
   CLOUDFLARE_ACCESS_ISSUER: string;
   CLOUDFLARE_ACCESS_AUD: string;
-  MIKWEB_AUTH_CLIENT_SECRET?: string;
+  MIKWEB_TO_MIKDATA_TOKEN?: string;
+  MIKDATA_TO_MIKD_CHAT_TOKEN?: string;
+  MIKDATA_CHAT_LEASE_MASTER_KEY?: string;
   WEBAUTHN_RP_ID?: string;
   WEBAUTHN_ORIGIN?: string;
   AFDIAN_USER_ID?: string;

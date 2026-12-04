@@ -2,7 +2,7 @@ import { testDatabase } from './d1';
 import { SessionService } from '../../src/auth/sessions';
 import { MinecraftLogin } from '../../src/auth/minecraft';
 import { Passkeys } from '../../src/auth/passkeys';
-import { authorizeWebChat } from '../../src/auth/chat';
+import { connectWebChat } from '../../src/auth/chat';
 import { asString } from '../../src/shared/http';
 import { resolveMikwebPlayer, mikwebError } from '../../src/mikweb';
 import { adminBuildings, playerBuildingAction } from '../../src/buildings/actions';
@@ -78,7 +78,9 @@ export function testAuthEnv(overrides: Partial<Env> = {}): Env {
     MINECRAFT_SERVER_PORT: '25565',
     CLOUDFLARE_ACCESS_ISSUER: 'https://team.cloudflareaccess.com',
     CLOUDFLARE_ACCESS_AUD: 'aud',
-    MIKWEB_AUTH_CLIENT_SECRET: 'test-secret',
+    MIKWEB_TO_MIKDATA_TOKEN: 'test-secret',
+    MIKDATA_TO_MIKD_CHAT_TOKEN: 'C'.repeat(42) + 'A',
+    MIKDATA_CHAT_LEASE_MASTER_KEY: 'A'.repeat(43),
     VPC_SERVICE: {
       fetch: async (input: RequestInfo | URL) => {
         const url = new URL(input.toString());
@@ -133,7 +135,7 @@ export async function authCall(store: { env: Env; ctx: ExecutionContext }, body:
       case 'accountSecurity': return await auth.accountSecurity(sessionId);
       case 'renameSecurityItem': return await auth.renameSecurityItem(sessionId, data.kind, asString(data.targetId), data.displayName);
       case 'revokeAccountSession': return await auth.revokeAccountSession(sessionId, asString(data.targetSessionId), data.all === true);
-      case 'authorizeWebChat': return await authorizeWebChat(auth, sessionId, asString(data.connectionId), asString(data.clientPublicKey));
+      case 'authorizeWebChat': return await connectWebChat(auth, sessionId, { type: 'authorize', connectionId: data.connectionId, channelBinding: data.channelBinding, chatScope: data.chatScope });
       case 'resolvePlayer': return await resolveMikwebPlayer(auth, sessionId, asString(data.name));
       default: throw new Error('Unknown fixture action ' + body.action);
     }

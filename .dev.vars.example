@@ -9,8 +9,14 @@ MINECRAFT_SERVER_PORT=25565
 CLOUDFLARE_ACCESS_ISSUER=https://your-team.cloudflareaccess.com
 CLOUDFLARE_ACCESS_AUD=your-access-application-aud
 
-# Required: shared server-side secret accepted from MikWeb auth BFF requests.
-MIKWEB_AUTH_CLIENT_SECRET=replace-with-the-same-server-secret-as-mikweb
+# Server-to-server token. Set the same value in MikWeb.
+MIKWEB_TO_MIKDATA_TOKEN=
+
+# Web chat requires two independent 32-byte values encoded as unpadded base64url.
+# Set the same token in mikd to authorize calls to its private chat API.
+MIKDATA_TO_MIKD_CHAT_TOKEN=
+# MikData alone uses this master key to derive per-session lease keys.
+MIKDATA_CHAT_LEASE_MASTER_KEY=
 
 # Optional: Afdian open API credentials for the public sponsor catalog.
 # Leave unset to serve sponsors from manual records only.

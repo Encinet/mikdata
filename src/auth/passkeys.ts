@@ -316,7 +316,7 @@ export class Passkeys {
   }
 }
 
-function webAuthnConfig(env: Env): { rpID: string; origins: string[] } {
+export function webAuthnConfig(env: Env): { rpID: string; origins: string[] } {
   const rpID = env.WEBAUTHN_RP_ID?.trim() || DEFAULT_WEBAUTHN_RP_ID;
   const origins = (env.WEBAUTHN_ORIGIN ?? DEFAULT_WEBAUTHN_ORIGIN)
     .split(',')

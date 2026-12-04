@@ -10,8 +10,9 @@ export async function sha256(value: string): Promise<string> {
 }
 
 // A public identifier for sharing one browser connection across tabs of this login.
-export function chatSessionScope(sessionId: string): Promise<string> {
-  return sha256('mik/webchat/shared-session/v1\0' + sessionId);
+export async function chatSessionScope(sessionId: string): Promise<string> {
+  const input = new TextEncoder().encode('mik/webchat/shared-session/v2\0' + sessionId);
+  return bufferToBase64url(await crypto.subtle.digest('SHA-384', input));
 }
 
 export function bufferToBase64url(value: Uint8Array | ArrayBuffer): string {

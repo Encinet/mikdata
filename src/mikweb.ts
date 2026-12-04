@@ -3,8 +3,8 @@ import type { Env } from './env';
 import { asString, authJson, readLimitedRequestText, RequestBodyTooLargeError } from './shared/http';
 import { SessionService } from './auth/sessions';
 import { MinecraftLogin } from './auth/minecraft';
-import { Passkeys } from './auth/passkeys';
-import { authorizeWebChat, checkChatLeases } from './auth/chat';
+import { Passkeys, webAuthnConfig } from './auth/passkeys';
+import { connectWebChat, checkChatLeases, TOKEN32 } from './auth/chat';
 import { playerBuildingAction, type UploadAction } from './buildings/actions';
 import { lookupPlayer, PluginUnavailableError } from './players/accounts';
 import { AUTH_RATE_LIMIT_WINDOW_SECONDS, CHALLENGE_TTL_SECONDS, sanitizeRateLimitPart, SESSION_ABSOLUTE_SECONDS } from './auth/policy';
@@ -57,23 +57,24 @@ function isAllowedAuthRoute(path: string, method: string): boolean {
   );
 }
 
-function chatSessionCookie(request: Request) {
+function sessionCookie(request: Request) {
   const cookies = (request.headers.get('cookie') ?? '').split(';')
     .map(part => part.trim()).filter(part => part.startsWith(SESSION_COOKIE_NAME + '='));
   const token = cookies.length === 1 ? cookies[0].slice(SESSION_COOKIE_NAME.length + 1) : '';
-  return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : '';
+  return TOKEN32.test(token) ? token : '';
 }
 
-export async function handleChatRequest(
-  request: Request, env: Env, ctx: ExecutionContext, path: '/chat/connect' | '/chat/check' | '/chat/session',
+export async function handleSessionRequest(
+  request: Request, env: Env, ctx: ExecutionContext, path: '/chat/connect' | '/chat/check' | '/auth/session',
 ) {
-  const reading = path === '/chat/session';
+  const reading = path === '/auth/session';
   if (request.method !== (reading ? 'GET' : 'POST')) return authJson({ error: 'method_not_allowed' }, 405);
   if (path !== '/chat/check') {
     const origin = request.headers.get('origin');
     const site = request.headers.get('sec-fetch-site');
-    if ((site && site !== 'same-origin') || (origin !== 'https://mcmik.top' && !(reading && !origin)))
-      return authJson({ error: 'forbidden' }, 403);
+    if (site && site !== 'same-origin' && !(reading && site === 'none')) return authJson({ error: 'forbidden' }, 403);
+    const validOrigin = reading ? (!origin || webAuthnConfig(env).origins.includes(origin)) : origin === 'https://mcmik.top';
+    if (!validOrigin) return authJson({ error: 'forbidden' }, 403);
   }
   if (!reading && request.headers.get('content-type')?.split(';')[0].trim() !== 'application/json')
     return authJson({ error: 'unsupported_media_type' }, 415);
@@ -81,15 +82,17 @@ export async function handleChatRequest(
   try {
     const sessions = new SessionService(env, ctx);
     const clientKey = 'ip:' + sanitizeRateLimitPart(request.headers.get('cf-connecting-ip') ?? 'unknown');
+    const limited = await enforceAuthRateLimits(path, request.method, clientKey, env);
+    if (limited) return limited;
     if (reading) {
-      const limited = await enforceAuthRateLimits('/auth/me', 'POST', clientKey, env);
-      if (limited) return limited;
-      const result = await sessions.me(chatSessionCookie(request), clientKey);
+      const result = await sessions.me(sessionCookie(request));
       const headers = sessionHeaders(result.body);
       if (result.status === 429 && typeof result.body.retryAfterSeconds === 'number')
         headers.set('Retry-After', String(result.body.retryAfterSeconds));
       return authJson(stripInternalAuthFields(result.body), result.status, headers);
     }
+    const token = path === '/chat/connect' ? sessionCookie(request) : '';
+    if (path === '/chat/connect' && !token) return authJson({ error: 'unauthenticated' }, 401);
     const payload = await readJsonObject(request, path === '/chat/check' ? 4096 : 1024);
     if (!payload.ok) return payload.response;
     const data = payload.data;
@@ -97,11 +100,7 @@ export async function handleChatRequest(
       const result = await checkChatLeases(sessions, data);
       return authJson(result.body, result.status);
     }
-    const token = chatSessionCookie(request);
-    if (!token) return authJson({ error: 'unauthenticated' }, 401);
-    const limited = await enforceAuthRateLimits(path, 'POST', clientKey, env);
-    if (limited) return limited;
-    const result = await authorizeWebChat(sessions, token, asString(data.connectionId), asString(data.clientPublicKey), data.chatScope);
+    const result = await connectWebChat(sessions, token, data);
     return authJson(stripInternalAuthFields(result.body), result.status);
   } catch (error) {
     const result = mikwebError(error);
@@ -316,8 +315,8 @@ async function enforceAuthRateLimits(
 
   checks.push({
     limiter:
-      routePath === '/auth/me' ? env.AUTH_SESSION_CHECK_IP_RATE_LIMITER : env.AUTH_CLIENT_RATE_LIMITER,
-    key: clientKey,
+      routePath === '/auth/me' || routePath === '/auth/session' || routePath === '/chat/check' ? env.AUTH_SESSION_CHECK_IP_RATE_LIMITER : env.AUTH_CLIENT_RATE_LIMITER,
+    key: routePath === '/chat/check' ? 'chat-check:' + clientKey : clientKey,
   });
 
   try {
@@ -406,7 +405,7 @@ async function readJsonObject(
 
 function isMikwebClientRequest(request: Request, env: Env): boolean {
   return safeSecretEqual(
-    env.MIKWEB_AUTH_CLIENT_SECRET?.trim(),
+    env.MIKWEB_TO_MIKDATA_TOKEN?.trim(),
     request.headers.get('X-Mikweb-Auth'),
   );
 }

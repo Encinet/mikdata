@@ -2,7 +2,7 @@ import type { Env } from './env';
 import { requireCloudflareAccess } from './auth/access';
 import { adminPage } from './admin/page';
 import { imagePublicBaseUrl } from './buildings/images/storage';
-import { handleChatRequest, handleMikwebRoute } from './mikweb';
+import { handleSessionRequest, handleMikwebRoute } from './mikweb';
 import { maintainAuth } from './auth/repository';
 import { maintainBuildings } from './buildings/actions';
 import { handleAdminBuildingsRoute } from './buildings/admin-route';
@@ -38,8 +38,8 @@ export default {
 async function handleRequest(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
 
-  if (url.pathname === '/chat/connect' || url.pathname === '/chat/check' || url.pathname === '/chat/session') {
-    return withoutCors(await handleChatRequest(request, env, ctx, url.pathname));
+  if (url.pathname === '/chat/connect' || url.pathname === '/chat/check' || url.pathname === '/auth/session') {
+    return withoutCors(await handleSessionRequest(request, env, ctx, url.pathname));
   }
 
   if (request.method === 'OPTIONS') {
